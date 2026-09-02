@@ -1,7 +1,7 @@
 {
   "name": "gitea-ai-connect",
-  "version": "1.0.0",
-  "description": "Gitea AI Connect — sidecar exposing Gitea REST v1 as Servio tools (repos, issues, PRs, branches, releases, users)",
+  "version": "1.1.0",
+  "description": "Gitea AI Connect — 31 read tools: repos (5), issues (5), pull requests (5), users/orgs (4), commits/branches (3), releases/wikis (3), labels/milestones/notifications (3), search + files (3). Combined with Pro (25) = 56 tools per Plugin Tool Coverage Standard v1.",
   "main": "src/index.js",
   "scripts": { "start": "node src/index.js" },
   "keywords": ["gitea", "git", "ai", "mcp", "servio"],
