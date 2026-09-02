@@ -1,0 +1,13 @@
+{
+  "name": "gitea-ai-connect",
+  "version": "1.0.0",
+  "description": "Gitea AI Connect — sidecar exposing Gitea REST v1 as Servio tools (repos, issues, PRs, branches, releases, users)",
+  "main": "src/index.js",
+  "scripts": { "start": "node src/index.js" },
+  "keywords": ["gitea", "git", "ai", "mcp", "servio"],
+  "author": "Gold Technology",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/chgold/gitea-ai-connect.git" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "express": "^4.19.2", "node-fetch": "^2.7.0" }
+}
