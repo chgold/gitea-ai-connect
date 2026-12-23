@@ -18,6 +18,11 @@
  *   POST {prefix}/confirm/:id           the USER approves / rejects (CSRF + password; Bearer refused)
  *   GET  {prefix}/confirmations/:id     status_url (Bearer; reports, never executes)
  *   legacy: GET /api/aiconnect-manifest, POST /api/aiconnect-tools/:name (same checks as v1/tools)
+ *   GET  /ai-connect/ (+ / , /ai-connect)  goldnat prompt generator page (kit 1.2.0): sign in → button
+ *   POST /ai-connect/                   login | generate | revoke | logout — CSRF bound to an HttpOnly
+ *                                       SameSite=Strict cookie; generate mints an access/refresh pair for
+ *                                       client "goldnat" within the user's scope ceiling and shows the
+ *                                       copy-ready prompt ONCE (same format as the hosted cores' /ai-connect/)
  *
  * Users: the sidecar has no user database of its own, so the operator defines who may connect
  * an agent: SERVIO_USERS_FILE (JSON list) or SERVIO_ADMIN_USER + SERVIO_ADMIN_PASSWORD_HASH.
@@ -42,7 +47,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const KIT_VERSION = '1.1.2';
+const KIT_VERSION = '1.2.0';
 const OOB = 'urn:ietf:wg:oauth:2.0:oob';
 const SCOPES = {
   read: 'Read data',
@@ -66,8 +71,11 @@ const DEFAULT_CLIENTS = {
 };
 const ALIASES = { 'claude-ai': 'claude', claude_client: 'claude', 'chatgpt-ai': 'chatgpt', openai: 'chatgpt', 'gemini-ai': 'gemini', gemini_ai: 'gemini', meta: 'meta-ai', meta_ai: 'meta-ai' };
 
+const GOLDNAT_CLIENTS = ['goldnat', 'webmcp-master'];
 const TTL = { code: 600, access: 3600, refresh: 30 * 86400, confirm: 900, csrf: 1800, duplicateWindow: 120 };
 const RATE = { perMinute: 50, perHour: 1000 };
+// prompt generator page (kit 1.2.0): failed sign-ins per user name / prompts per user
+const GEN_LIMIT = { loginFails: 10, loginWindow: 900, prompts: 10, promptWindow: 3600 };
 
 // ── small helpers ──────────────────────────────────────────────────────────────
 const now = () => Math.floor(Date.now() / 1000);
@@ -210,6 +218,13 @@ const T = {
     done: 'Done', rejected: 'The action was rejected. Nothing was done.', expired: 'This request has expired.',
     badLogin: 'Wrong user name or password.', notConfigured: 'No user is configured on this sidecar yet (SERVIO_USERS_FILE / SERVIO_ADMIN_USER).',
     error: 'Error', notYours: 'This request belongs to another user.',
+    genTitle: 'Connect to goldnat', genIntro: 'Sign in, then press the button to get a ready prompt. Paste it in goldnat.ai to connect this site.',
+    signedInAs: 'Signed in as', yourScopes: 'Your permissions', generate: 'Generate prompt for goldnat', revokeAll: 'Revoke all my tokens',
+    logout: 'Sign out', signinBtn: 'Sign in', manifest: 'Manifest (technical)', promptTitle: 'Your goldnat prompt',
+    promptSave: 'Copy it now — it is shown only once. Access token: 1 hour; refresh token: 30 days (goldnat renews it by itself).',
+    copy: 'Copy prompt', copied: 'Copied', steps: 'Copy the prompt, open goldnat.ai and paste it in the chat as usual.',
+    revoked: 'Revoked tokens:', back: 'Back', tooMany: 'Too many attempts — try again later.', noScopes: 'This user has no permissions.',
+    sessionExpired: 'The page expired — sign in again.',
   },
   he: {
     signin: 'יש להתחבר כדי להמשיך', user: 'שם משתמש', pass: 'סיסמה', approve: 'אישור', deny: 'דחייה',
@@ -219,6 +234,13 @@ const T = {
     done: 'בוצע', rejected: 'הפעולה נדחתה. לא בוצע דבר.', expired: 'תוקף הבקשה פג.',
     badLogin: 'שם משתמש או סיסמה שגויים.', notConfigured: 'עדיין לא הוגדר משתמש בשירות הזה (SERVIO_USERS_FILE / SERVIO_ADMIN_USER).',
     error: 'שגיאה', notYours: 'הבקשה הזאת שייכת למשתמש אחר.',
+    genTitle: 'חיבור ל-goldnat', genIntro: 'יש להתחבר, ואז ללחוץ על הכפתור כדי לקבל פרומפט מוכן. מדביקים אותו ב-goldnat.ai כדי לחבר את האתר.',
+    signedInAs: 'מחובר בתור', yourScopes: 'ההרשאות שלך', generate: 'יצירת פרומפט ל-goldnat', revokeAll: 'ביטול כל המפתחות שלי',
+    logout: 'התנתקות', signinBtn: 'התחברות', manifest: 'מניפסט (טכני)', promptTitle: 'הפרומפט שלך ל-goldnat',
+    promptSave: 'יש להעתיק עכשיו — הוא מוצג פעם אחת בלבד. מפתח גישה: שעה; מפתח חידוש: 30 יום (goldnat מחדש לבד).',
+    copy: 'העתקת הפרומפט', copied: 'הועתק', steps: 'מעתיקים את הפרומפט, פותחים את goldnat.ai ומדביקים בצ\'אט כרגיל.',
+    revoked: 'מפתחות שבוטלו:', back: 'חזרה', tooMany: 'יותר מדי ניסיונות — כדאי לנסות שוב מאוחר יותר.', noScopes: 'למשתמש הזה אין הרשאות.',
+    sessionExpired: 'תוקף הדף פג — יש להתחבר שוב.',
   },
 };
 const langOf = (req) => (/^he\b|^iw\b/i.test(String(req.headers['accept-language'] || '')) ? 'he' : 'en');
@@ -479,12 +501,12 @@ function createServio(options) {
     if (!pair) return;
     for (const [k, r] of Object.entries(store.data.tokens)) if (r.pair === pair) delete store.data.tokens[k];
   }
-  function issuePair(client, user, scopes) {
+  function issuePair(client, user, scopes, extra = {}) {
     const pair = b64url(crypto.randomBytes(12));
     const access = randomToken('sca_', 96);
     const refresh = randomToken('scr_', 96);
-    store.data.tokens[sha256(access)] = { type: 'access', pair, client, user, scopes, exp: now() + TTL.access };
-    store.data.tokens[sha256(refresh)] = { type: 'refresh', pair, client, user, scopes, exp: now() + TTL.refresh };
+    store.data.tokens[sha256(access)] = { type: 'access', pair, client, user, scopes, exp: now() + TTL.access, ...extra };
+    store.data.tokens[sha256(refresh)] = { type: 'refresh', pair, client, user, scopes, exp: now() + TTL.refresh, ...extra };
     return { pair, body: { access_token: access, token_type: 'Bearer', expires_in: TTL.access, refresh_token: refresh, refresh_token_expires_in: TTL.refresh, scope: scopes.join(' ') } };
   }
 
@@ -493,8 +515,12 @@ function createServio(options) {
     const grantType = String(b.grant_type || '');
     if (!grantType) return oauthError(res, 400, 'invalid_request', 'grant_type is required');
     if (grantType !== 'authorization_code' && grantType !== 'refresh_token') return oauthError(res, 400, 'unsupported_grant_type', 'unsupported grant_type');
-    if (!b.client_id) return oauthError(res, 400, 'invalid_request', 'client_id is required');
-    const cid = normalizeClientId(b.client_id);
+    // kit 1.2.0: a pair minted by the prompt generator belongs to Goldnat; goldnat may refresh it under either of its
+    // client ids (goldnat / webmcp-master) or without one — any other client is refused as before.
+    const genRec = grantType === 'refresh_token' && b.refresh_token ? store.data.tokens[sha256(b.refresh_token)] : null;
+    const generatorPair = !!(genRec && genRec.source === 'generator');
+    if (!b.client_id && !generatorPair) return oauthError(res, 400, 'invalid_request', 'client_id is required');
+    const cid = b.client_id ? normalizeClientId(b.client_id) : 'goldnat';
     if (!cid) return oauthError(res, 401, 'invalid_client', 'unknown client');
 
     if (grantType === 'authorization_code') {
@@ -529,11 +555,12 @@ function createServio(options) {
     if (!b.refresh_token) return oauthError(res, 400, 'invalid_request', 'refresh_token is required');
     const rec = store.data.tokens[sha256(b.refresh_token)];
     if (!rec || rec.type !== 'refresh' || rec.exp < now()) return oauthError(res, 400, 'invalid_grant', 'invalid refresh token');
-    if (rec.client !== cid) return oauthError(res, 400, 'invalid_grant', 'refresh token was issued to another client');
+    const sameClient = rec.client === cid || (rec.source === 'generator' && GOLDNAT_CLIENTS.includes(cid));
+    if (!sameClient) return oauthError(res, 400, 'invalid_grant', 'refresh token was issued to another client');
     const user = users[rec.user];
     if (!user || user.blocked) { revokePair(rec.pair); store.save(); return oauthError(res, 400, 'invalid_grant', 'user no longer allowed'); }
     revokePair(rec.pair); // rotation: the old pair stops working
-    const issued = issuePair(cid, user.username, rec.scopes.filter((s) => user.scopes.includes(s)));
+    const issued = issuePair(rec.client, user.username, rec.scopes.filter((s) => user.scopes.includes(s)), rec.source ? { source: rec.source } : {});
     store.save();
     store.audit('token_refreshed', { client: cid, user: user.username });
     return res.status(200).set({ 'Cache-Control': 'no-store', Pragma: 'no-cache' }).json(issued.body);
@@ -795,6 +822,217 @@ function createServio(options) {
       + `<p>${ok ? T[lang].done : `${T[lang].error}: ${esc(result.body.message)}`}</p>`));
   }
 
+  // ── goldnat prompt generator (kit 1.2.0) ────────────────────────────────────
+  // The hosted cores (WordPress / XenForo / NodeBB …) give a signed-in user a page that mints a token pair for
+  // that user and prints a copy-ready prompt for goldnat (servio_addSite …). Same here, for the sidecar's own
+  // users: GET shows sign-in or the buttons; every POST needs the CSRF token bound to an HttpOnly SameSite=Strict
+  // cookie; tokens are shown once (no-store) and stored only as SHA-256; the audit log never holds token values.
+  const genPath = `${publicPath}/ai-connect/`;
+  const genCookiePath = `${publicPath}/ai-connect`;
+  const genSessions = new Map(); // cookie id → { user, csrf, exp }
+  const loginFails = new Map(); // user name → [unix seconds]
+  const promptsMade = new Map(); // user name → [unix seconds]
+  function windowCount(map, key, windowSec) {
+    const t = now();
+    if (map.size > 5000 && !map.has(key)) map.clear(); // bound memory against made-up user names
+    const list = (map.get(key) || []).filter((x) => x > t - windowSec);
+    map.set(key, list);
+    return list;
+  }
+  function genSession(req, res, { fresh = false } = {}) {
+    const sid = parseCookies(req.headers.cookie).servio_gen;
+    let s = !fresh && sid && genSessions.get(sid);
+    if (s && s.exp >= now()) return s;
+    if (sid) genSessions.delete(sid);
+    const id = b64url(crypto.randomBytes(24));
+    s = { id, user: null, csrf: b64url(crypto.randomBytes(24)), exp: now() + TTL.csrf };
+    genSessions.set(id, s);
+    res.setHeader('Set-Cookie', `servio_gen=${id}; Path=${genCookiePath}; HttpOnly; SameSite=Strict${secureCookie ? '; Secure' : ''}; Max-Age=${TTL.csrf}`);
+    for (const [k, v] of genSessions) if (v.exp < now()) genSessions.delete(k);
+    return s;
+  }
+  function genSessionFromCookie(req) {
+    const sid = parseCookies(req.headers.cookie).servio_gen;
+    const s = sid && genSessions.get(sid);
+    return s && s.exp >= now() ? s : null;
+  }
+  function schemaHint(tool, maxOptional = 3) {
+    const props = (tool.input_schema && tool.input_schema.properties) || {};
+    const names = Object.keys(props);
+    if (!names.length) return 'no arguments';
+    const required = new Set((tool.input_schema && tool.input_schema.required) || []);
+    const req = []; const opt = [];
+    for (const n of names) {
+      const spec = props[n] || {};
+      let part = `${n}=${spec.type || 'string'}`;
+      if (required.has(n)) { req.push(part); continue; }
+      if (spec.default !== undefined) part += ` (default ${spec.default})`;
+      opt.push(part);
+    }
+    if (req.length) req[req.length - 1] += ' [required]';
+    const shown = opt.slice(0, maxOptional);
+    let hint = req.concat(shown).join(', ');
+    if (opt.length > shown.length) hint += `, +${opt.length - shown.length} more`;
+    return hint;
+  }
+  /** Same format as the hosted cores' generator (NodeBB info.js buildPrompt / XF InfoPage). */
+  function buildPrompt(accessToken, refreshToken, scopes, visible) {
+    let siteNameMcp = publicUrl;
+    try { const u = new URL(publicUrl); siteNameMcp = u.hostname + u.pathname.replace(/\/+$/, ''); } catch (_e) { /* keep */ }
+    const siteKey = siteNameMcp.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const siteName = String(options.name || options.slug).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 120);
+    const listed = visible.filter((t) => scopes.includes(t.required_scope || 'read'));
+    const L = [];
+    L.push(`You have access to ${siteName} via AI Connect (Servio sidecar).`);
+    L.push('');
+    L.push('## Add site (goldnat.ai recommended)');
+    L.push('Call servio_addSite (or webmcp_addSite for backward compat) with these parameters:');
+    L.push(`  name:          "${siteNameMcp}"`);
+    L.push(`  manifest_url:  "${abs('/manifest')}"`);
+    L.push(`  token_url:     "${abs('/oauth/token')}"`);
+    L.push(`  token:         "Bearer ${accessToken}"`);
+    L.push(`  refresh_token: "${refreshToken}"`);
+    L.push('');
+    L.push('IMPORTANT: Paste BOTH token and refresh_token — otherwise the connection will stop working after 1 hour.');
+    L.push('');
+    L.push(`Permissions of this token: ${scopes.join(' ')}`);
+    L.push('After adding the site, call these tools by EXACT name (do not search — use directly):');
+    for (const t of listed) {
+      const mcpName = `${siteKey}_${t.name.replace('.', '_')}`;
+      L.push(`  ${mcpName.padEnd(50)} <- ${schemaHint(t)}${confirmationOf(t) ? ' [needs user confirmation]' : ''}`);
+    }
+    L.push('');
+    if (listed.some((t) => confirmationOf(t))) {
+      L.push("## Actions that need the user's confirmation");
+      L.push('Tools marked [needs user confirmation] do NOT run when you call them. They answer HTTP 202');
+      L.push('"confirmation_required" with a "summary" and a "confirm_url". Tell the user the summary, give them');
+      L.push('the confirm_url (they confirm there with their user name and password), and say nothing has happened');
+      L.push('yet. Never repeat the call on your own. After the user confirms, call the same tool with the same');
+      L.push('arguments plus "confirmation_id" (or GET "status_url") to read the result.');
+      L.push('');
+    }
+    L.push('## Direct calls (when MCP is not available)');
+    L.push(`  POST ${abs('/v1/tools/{tool_name}')}`);
+    L.push(`  Authorization: Bearer ${accessToken}`);
+    L.push('  Content-Type: application/json');
+    L.push('  body: the tool arguments as a JSON object, e.g. {} for a tool with no arguments');
+    L.push('Tokens are accepted ONLY in the Authorization header (never in the URL).');
+    L.push('');
+    L.push('## Token Refresh (valid 30 days)');
+    L.push('When access_token expires (after 1 hour), refresh it:');
+    L.push(`  POST ${abs('/oauth/token')}`);
+    L.push('  Content-Type: application/json');
+    L.push(`  {"grant_type":"refresh_token","refresh_token":"${refreshToken}","client_id":"goldnat"}`);
+    L.push('Response contains a new access_token + new refresh_token (old pair is revoked).');
+    L.push('');
+    L.push('## Revoke a token (when you no longer need access)');
+    L.push(`  POST ${abs('/oauth/revoke')}`);
+    L.push('  Content-Type: application/json');
+    L.push('  {"token":"<the access or refresh token>"}');
+    L.push(`The user can also revoke all their tokens on ${publicUrl}/ai-connect/ (sign in → "Revoke all my tokens").`);
+    L.push('');
+    L.push('IMPORTANT: Do NOT use webmcp tool search — it may return tools from other sites.');
+    L.push('Call the tools listed above by their EXACT full name.');
+    L.push('Security note: This token acts on behalf of the user who generated it. Handle it with care.');
+    return L.join('\n');
+  }
+  function genPage(req, res, lang, { status = 200, message = '', s = null } = {}) {
+    const t = T[lang];
+    const sess = s || genSession(req, res);
+    const csrfField = `<input type="hidden" name="csrf_token" value="${esc(sess.csrf)}">`;
+    const user = sess.user && users[sess.user];
+    const m = abs('/manifest');
+    let body = `<h1>${esc(options.name)}</h1><p>${t.genIntro}</p>` + (message ? `<p class="err">${esc(message)}</p>` : '');
+    if (!Object.keys(users).length) {
+      body += `<p class="err">${t.notConfigured}</p>`;
+    } else if (!user) {
+      body += `<form method="post" action="${esc(genPath)}">${csrfField}<input type="hidden" name="action" value="login">`
+        + `<p>${t.signin}</p><label>${t.user}<input type="text" name="username" autocomplete="username"></label>`
+        + `<label>${t.pass}<input type="password" name="password" autocomplete="current-password"></label>`
+        + `<button type="submit">${t.signinBtn}</button></form>`;
+    } else {
+      body += `<p>${t.signedInAs} <b>${esc(user.username)}</b> · ${t.yourScopes}: ${esc(user.scopes.join(' ') || '—')}</p>`
+        + `<form method="post" action="${esc(genPath)}">${csrfField}<button type="submit" name="action" value="generate">${t.generate}</button></form>`
+        + `<form method="post" action="${esc(genPath)}">${csrfField}<button type="submit" name="action" value="revoke">${t.revokeAll}</button>`
+        + `<button type="submit" name="action" value="logout">${t.logout}</button></form>`;
+    }
+    body += `<p><small>${t.manifest}: <a href="${esc(m)}">${esc(m)}</a></small></p>`;
+    return res.status(status).type('html').send(page(lang, `${t.genTitle} — ${options.name}`, body));
+  }
+  function genHeaders(res) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  }
+  function getGenerator(req, res) {
+    genHeaders(res);
+    return genPage(req, res, langOf(req));
+  }
+  async function postGenerator(req, res) {
+    const lang = langOf(req);
+    const t = T[lang];
+    genHeaders(res);
+    if (!browserOnly(req, res, lang)) return undefined;
+    const body = req.body || {};
+    const sess = genSessionFromCookie(req);
+    if (!sess || !body.csrf_token || !safeEqual(body.csrf_token, sess.csrf)) {
+      // a bad token never ends a valid session (it is only refused); no session yet → start one for the next try
+      return genPage(req, res, lang, { status: 403, message: `Invalid or missing CSRF token — ${t.sessionExpired}`, s: sess || genSession(req, res, { fresh: true }) });
+    }
+    const action = String(body.action || '');
+    if (action === 'login') {
+      const name = String(body.username || '').slice(0, 200);
+      if (windowCount(loginFails, name, GEN_LIMIT.loginWindow).length >= GEN_LIMIT.loginFails) {
+        store.audit('generator_login_locked', { user: name });
+        return genPage(req, res, lang, { status: 429, message: t.tooMany, s: sess });
+      }
+      const user = signIn(body);
+      if (!user) {
+        loginFails.get(name).push(now());
+        store.audit('generator_login_failed', { user: name });
+        return genPage(req, res, lang, { status: 401, message: t.badLogin, s: sess });
+      }
+      if (user.blocked) return genPage(req, res, lang, { status: 403, message: 'user_blocked', s: sess });
+      genSessions.delete(sess.id); // new session id after sign-in (no fixation)
+      const fresh = genSession(req, res, { fresh: true });
+      fresh.user = user.username;
+      store.audit('generator_login', { user: user.username });
+      return res.redirect(303, genPath);
+    }
+    const user = sess.user && users[sess.user];
+    if (!user) return genPage(req, res, lang, { status: 401, message: t.sessionExpired, s: sess });
+    if (user.blocked) return genPage(req, res, lang, { status: 403, message: 'user_blocked', s: sess });
+    if (action === 'logout') {
+      genSessions.delete(sess.id);
+      genSession(req, res, { fresh: true });
+      return res.redirect(303, genPath);
+    }
+    if (action === 'revoke') {
+      let n = 0;
+      for (const [k, r] of Object.entries(store.data.tokens)) if (r.user === user.username) { delete store.data.tokens[k]; n++; }
+      store.save();
+      store.audit('generator_revoke_all', { user: user.username, tokens: n });
+      return genPage(req, res, lang, { message: `${t.revoked} ${n}`, s: sess });
+    }
+    if (action !== 'generate') return genPage(req, res, lang, { status: 400, message: 'unknown action', s: sess });
+    const scopes = user.scopes.filter((s) => SCOPES[s]);
+    if (!scopes.length) return genPage(req, res, lang, { status: 403, message: t.noScopes, s: sess });
+    const made = windowCount(promptsMade, user.username, GEN_LIMIT.promptWindow);
+    if (made.length >= GEN_LIMIT.prompts) return genPage(req, res, lang, { status: 429, message: t.tooMany, s: sess });
+    made.push(now());
+    const visible = await availableTools();
+    const issued = issuePair('goldnat', user.username, scopes, { source: 'generator' });
+    store.save();
+    store.audit('token_issued', { client: 'goldnat', user: user.username, scopes, source: 'generator' });
+    const prompt = buildPrompt(issued.body.access_token, issued.body.refresh_token, scopes, visible);
+    const html = `<h1>${esc(options.name)}</h1><p><b>${t.steps}</b></p><p class="err">${t.promptSave}</p>`
+      + `<button type="button" id="copy">${t.copy}</button><pre id="prompt">${esc(prompt)}</pre>`
+      + `<p><a href="${esc(genPath)}">${t.back}</a></p>`
+      + `<script>document.getElementById('copy').onclick=function(){var b=this;navigator.clipboard.writeText(document.getElementById('prompt').textContent).then(function(){b.textContent=${JSON.stringify(t.copied)};});};</script>`;
+    return res.status(200).type('html').send(page(lang, `${t.promptTitle} — ${options.name}`, html));
+  }
+
   // ── mount ───────────────────────────────────────────────────────────────────
   function mount(app, express) {
     const json = express.json({ limit: options.jsonLimit || '5mb' });
@@ -813,12 +1051,9 @@ function createServio(options) {
     app.get(`${prefix}/confirmations/:id`, getStatus);
     app.get(`${prefix}/confirm/:id`, getConfirm);
     app.post(`${prefix}/confirm/:id`, form, postConfirm);
-    // Info page at the base path (and /ai-connect/) — people paste the site root; point them at the manifest.
-    const sendInfo = (req, res) => {
-      const m = abs('/manifest');
-      res.status(200).type('html').send(`<!doctype html><meta charset="utf-8"><title>${esc(options.name)}</title><h1>${esc(options.name)}</h1><p>Servio sidecar (OAuth 2.0 + PKCE).</p><p>Manifest: <a href="${esc(m)}">${esc(m)}</a></p>`);
-    };
-    app.get(['/', '/ai-connect', '/ai-connect/'], sendInfo);
+    // Base path + /ai-connect/: the goldnat prompt generator (kit 1.2.0; was a bare info page in 1.1.2).
+    app.get(['/', '/ai-connect', '/ai-connect/'], getGenerator);
+    app.post(['/ai-connect', '/ai-connect/'], form, (req, res) => postGenerator(req, res).catch(() => toolError(res, 500, 'internal_error', 'generator failed')));
     app.get('/health', (req, res) => res.json({ ok: true, tools: tools.length, auth: 'oauth2-pkce', users_configured: Object.keys(users).length > 0 }));
     // JSON parse errors → Servio envelope, never an HTML stack trace
     // eslint-disable-next-line no-unused-vars
