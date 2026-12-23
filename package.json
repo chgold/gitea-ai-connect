@@ -1,10 +1,13 @@
 {
   "name": "gitea-ai-connect",
-  "version": "1.1.0",
-  "description": "Gitea AI Connect — 31 read tools: repos (5), issues (5), pull requests (5), users/orgs (4), commits/branches (3), releases/wikis (3), labels/milestones/notifications (3), search + files (3). Combined with Pro (25) = 56 tools per Plugin Tool Coverage Standard v1.",
+  "version": "2.0.0",
+  "description": "Gitea AI Connect — Goldnat Servio sidecar for Gitea 1.2x / 28.x and Forgejo: 99 read tools over the REST API — repositories, files, git tree / blobs / refs, commits + diffs, compare, CI statuses, issues (comments, timeline, reactions, attachments, dependencies, time tracking), pull requests (files, commits, reviews, inline comments, diff), releases + assets, wiki, packages, project boards, notifications, Gitea Actions (runs, jobs, logs, artifacts, runners, secret names, variables), teams, collaborators, webhooks, branch protection. OAuth 2 + PKCE via servio-sidecar-kit; every path segment validated.",
   "main": "src/index.js",
-  "scripts": { "start": "node src/index.js" },
-  "keywords": ["gitea", "git", "ai", "mcp", "servio"],
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": ["gitea", "forgejo", "git", "ai", "mcp", "servio"],
   "author": "Gold Technology",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/chgold/gitea-ai-connect.git" },
